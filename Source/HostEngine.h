@@ -1,9 +1,11 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "BuiltinSynth.h"
+#include "Arrangement.h"
 
-// 声宿音频引擎：1 个乐器槽 + 4 个效果槽串联，主增益、电平、录音。
-// 没有乐器时，音频输入（麦克风/线路）直通效果链，方便人声过效果录音。
+// 声宿音频引擎：内置采样乐器（开箱即用）或 VST3 乐器槽 + 4 个效果槽串联，
+// 主增益、电平、录音。选「无」时音频输入直通效果链，方便人声过效果录音。
 class HostEngine final : public juce::AudioPlayHead
 {
 public:
@@ -43,6 +45,21 @@ public:
     juce::AudioPluginInstance* getPlugin (int slotIndex) const;
     juce::PluginDescription getSlotDescription (int slotIndex) const;
 
+    // 内置音色：index 0..6 选乐器，-1 表示无（音频输入直通）。
+    // 加载 VST3 乐器后自动切到插件；再选内置乐器切回来。
+    juce::String setBuiltinInstrument (int index);
+    int getBuiltinInstrument() const { return builtinIndex; }
+    bool isBuiltinActive() const { return builtinActive; }
+    juce::String builtinInstrumentName() const;
+    BuiltinSynth& getBuiltinSynth() { return builtinSynth; }
+
+    // 多轨编曲（内置音色播放，过效果链与主增益，可录音）
+    juce::String loadArrangement (const juce::File& midiFile);
+    void playArrangement();
+    void stopArrangement();
+    juce::String exportArrangement (const juce::File& outputFile);
+    Arrangement& getArrangement() { return arrangement; }
+
     void setMasterGain (float gain) { masterGain.store (gain); }
     float getMasterGain() const { return masterGain.load(); }
     float getPeakLevel() const { return peakLevel.load(); }
@@ -64,6 +81,10 @@ private:
     void preparePlugin (juce::AudioPluginInstance& plugin, bool isInstrument);
 
     std::array<Slot, totalSlots> slots;
+    BuiltinSynth builtinSynth;
+    Arrangement arrangement;
+    int builtinIndex = 0;       // 默认内置钢琴，开箱出声
+    bool builtinActive = true;
     juce::CriticalSection processLock;
     juce::MidiBuffer emptyMidiBuffer; // 预分配，音频线程零分配
 

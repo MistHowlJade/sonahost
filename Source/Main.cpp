@@ -4,6 +4,77 @@
 
 #include <iostream>
 
+namespace
+{
+
+void printHelp()
+{
+    std::cout
+        << "声宿 Sonahost — 内置音色 + VST3 插件宿主（开箱即用，插件为扩展）\n"
+        << "用法:\n"
+        << "  Sonahost                                    启动图形界面\n"
+        << "  Sonahost --self-test <乐器.vst3> <效果.vst3> <输出.wav>\n"
+        << "                                              无头自检：加载两个插件、喂 MIDI、离线渲染 WAV 并输出 JSON 报告\n"
+        << "  Sonahost --scan <目录或.vst3路径>            无头扫描插件并输出 JSON（损坏插件会报错跳过）\n"
+        << "  Sonahost --render-midi <输入.mid> <输出.wav> [音色库.sf2]\n"
+        << "                                              用内置音色渲染 MIDI 文件并输出 JSON 报告\n"
+        << "  Sonahost --builtin-test <输出.wav> [音色库.sf2]\n"
+        << "                                              内置音色逐乐器自检并输出 JSON 报告\n"
+        << "  Sonahost --arrangement-test <输入.mid> <输出.wav> [音色库.sf2]\n"
+        << "                                              编曲导入分轨+导出自检并输出 JSON 报告\n"
+        << "  Sonahost --version                          显示版本\n"
+        << "  Sonahost --help                             显示本帮助\n";
+}
+
+// 返回 >=0 表示已处理命令行模式（值为退出码），-1 表示启动图形界面。
+int runCommandLineMode (const juce::StringArray& args)
+{
+    if (args.contains ("--help") || args.contains ("-h"))
+    {
+        printHelp();
+        return 0;
+    }
+
+    if (args.contains ("--version"))
+    {
+        std::cout << "Sonahost " << JUCE_APPLICATION_VERSION_STRING << std::endl;
+        return 0;
+    }
+
+    auto argsAfter = [&args] (const char* flag)
+    {
+        juce::StringArray result;
+        const int index = args.indexOf (flag);
+        for (int i = index + 1; i < args.size(); ++i)
+            result.add (args[i]);
+        return result;
+    };
+
+    if (args.contains ("--self-test"))
+        return runSelfTest (argsAfter ("--self-test"));
+    if (args.contains ("--render-midi"))
+        return runRenderMidi (argsAfter ("--render-midi"));
+    if (args.contains ("--builtin-test"))
+        return runBuiltinTest (argsAfter ("--builtin-test"));
+    if (args.contains ("--arrangement-test"))
+        return runArrangementTest (argsAfter ("--arrangement-test"));
+
+    const int scanIndex = args.indexOf ("--scan");
+    if (scanIndex >= 0)
+    {
+        if (scanIndex + 1 >= args.size())
+        {
+            std::cout << "{\"ok\":false,\"error\":\"用法: Sonahost --scan <目录或.vst3路径>\"}" << std::endl;
+            return 2;
+        }
+        return runScanTest (args[scanIndex + 1]);
+    }
+
+    return -1;
+}
+
+} // namespace
+
 class SonahostApplication final : public juce::JUCEApplication
 {
 public:
@@ -13,6 +84,18 @@ public:
 
     void initialise (const juce::String&) override
     {
+        // 命令行模式（自检/扫描/渲染）：不开窗口，跑完带退出码退出。
+        // 入口统一走 START_JUCE_APPLICATION，保证 Windows 下正确生成
+        // WinMain 并链接 JUCEApplicationBase::main（juce_gui_basics 提供）。
+        const auto args = juce::JUCEApplicationBase::getCommandLineParameterArray();
+        const int cliResult = runCommandLineMode (args);
+        if (cliResult >= 0)
+        {
+            setApplicationReturnValue (cliResult);
+            quit();
+            return;
+        }
+
         mainWindow = std::make_unique<MainWindow> (juce::String::fromUTF8 ("声宿 Sonahost"));
     }
 
@@ -49,69 +132,4 @@ private:
     std::unique_ptr<MainWindow> mainWindow;
 };
 
-namespace
-{
-
-void printHelp()
-{
-    std::cout
-        << "声宿 Sonahost — VST3 插件宿主\n"
-        << "用法:\n"
-        << "  Sonahost                                    启动图形界面\n"
-        << "  Sonahost --self-test <乐器.vst3> <效果.vst3> <输出.wav>\n"
-        << "                                              无头自检：加载两个插件、喂 MIDI、离线渲染 WAV 并输出 JSON 报告\n"
-        << "  Sonahost --scan <目录或.vst3路径>            无头扫描插件并输出 JSON（损坏插件会报错跳过）\n"
-        << "  Sonahost --version                          显示版本\n"
-        << "  Sonahost --help                             显示本帮助\n";
-}
-
-} // namespace
-
-int main (int argc, char* argv[])
-{
-    juce::StringArray args;
-    for (int i = 1; i < argc; ++i)
-        args.add (juce::String::fromUTF8 (argv[i]));
-
-    if (args.contains ("--help") || args.contains ("-h"))
-    {
-        printHelp();
-        return 0;
-    }
-
-    if (args.contains ("--version"))
-    {
-        std::cout << "Sonahost " << JUCE_APPLICATION_VERSION_STRING << std::endl;
-        return 0;
-    }
-
-    const int selfTestIndex = args.indexOf ("--self-test");
-    const int scanIndex = args.indexOf ("--scan");
-
-    if (selfTestIndex >= 0 || scanIndex >= 0)
-    {
-        // 无头模式：只初始化消息管理器，不开窗口
-        juce::ScopedJuceInitialiser_GUI juceInitialiser;
-
-        if (selfTestIndex >= 0)
-        {
-            juce::StringArray testArgs;
-            for (int i = selfTestIndex + 1; i < args.size(); ++i)
-                testArgs.add (args[i]);
-            return runSelfTest (testArgs);
-        }
-
-        if (scanIndex + 1 >= args.size())
-        {
-            std::cout << "{\"ok\":false,\"error\":\"用法: Sonahost --scan <目录或.vst3路径>\"}" << std::endl;
-            return 2;
-        }
-        return runScanTest (args[scanIndex + 1]);
-    }
-
-    juce::JUCEApplicationBase::createInstance = [] () -> juce::JUCEApplicationBase*
-    {
-        return new SonahostApplication();
-    };
-    return juce::JUCEApplicationBase::main (argc, const_cast<const char**> (argv));
-}
+START_JUCE_APPLICATION (SonahostApplication)

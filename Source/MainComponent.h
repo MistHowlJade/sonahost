@@ -85,6 +85,10 @@ private:
     void refreshSlotRows();
     void refreshMidiDevices();
 
+    void importArrangement();
+    void rebuildMixerRows();
+    void selectBuiltinInstrument (int comboIndex);
+    void syncBuiltinBox();
     void showLoadMenu (int slotIndex);
     void loadPluginIntoSlot (int slotIndex, const juce::PluginDescription& description,
                              const juce::MemoryBlock* stateToRestore = nullptr);
@@ -119,9 +123,32 @@ private:
     juce::Slider bpmSlider;
     juce::Label masterLabel { {}, juce::String::fromUTF8 ("主增益") };
     juce::Slider masterSlider;
+    juce::Label builtinLabel { {}, juce::String::fromUTF8 ("内置音色") };
+    juce::ComboBox builtinBox;
     juce::Label midiLabel { {}, juce::String::fromUTF8 ("MIDI 输入") };
     juce::ComboBox midiDeviceBox;
     juce::Label statusLabel;
+
+    // 编曲区：多轨 MIDI + 混音台 + 走带
+    juce::Label arrangementTitle { {}, juce::String::fromUTF8 ("编曲（多轨 MIDI · 内置音色）") };
+    juce::TextButton importMidiButton { juce::String::fromUTF8 ("导入 MIDI…") };
+    juce::TextButton playButton { juce::String::fromUTF8 ("▶ 播放") };
+    juce::TextButton stopButton { juce::String::fromUTF8 ("■ 停止") };
+    juce::ToggleButton loopButton { juce::String::fromUTF8 ("循环") };
+    juce::TextButton exportButton { juce::String::fromUTF8 ("导出伴奏 WAV") };
+    juce::Slider progressSlider;
+    juce::Label timeLabel { {}, "0:00 / 0:00" };
+    juce::Viewport mixerViewport;
+    juce::Component mixerContent;
+    struct MixerRow
+    {
+        juce::Label nameLabel;
+        juce::ToggleButton muteButton { juce::String::fromUTF8 ("静音") };
+        juce::Slider volumeSlider;
+        juce::Slider panSlider;
+        int channel = 0;
+    };
+    std::vector<std::unique_ptr<MixerRow>> mixerRows;
 
     juce::Label pluginListTitle { {}, juce::String::fromUTF8 ("已扫描插件（双击加载）") };
     juce::ListBox pluginListBox { "plugins", this };

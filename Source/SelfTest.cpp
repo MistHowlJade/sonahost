@@ -1,6 +1,7 @@
 #include "SelfTest.h"
 #include "HostEngine.h"
 #include "PluginPaths.h"
+#include "BuiltinSynth.h"
 
 #include <iostream>
 
@@ -307,4 +308,342 @@ int runScanTest (const juce::String& path)
     printJson (juce::var (report));
 
     return 0;
+}
+
+//==============================================================================
+// 内置音色：MIDI 文件渲染 + 逐乐器自检
+namespace
+{
+
+struct RenderStats { double rms = 0.0; double peak = 0.0; };
+
+RenderStats measureBuffer (const juce::AudioBuffer<float>& buffer)
+{
+    double sum = 0.0;
+    float peak = 0.0f;
+    for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+    {
+        const float* data = buffer.getReadPointer (ch);
+        for (int i = 0; i < buffer.getNumSamples(); ++i)
+        {
+            sum += (double) data[i] * (double) data[i];
+            peak = juce::jmax (peak, std::abs (data[i]));
+        }
+    }
+    const auto count = (double) buffer.getNumChannels() * (double) buffer.getNumSamples();
+    return { count > 0 ? std::sqrt (sum / count) : 0.0, (double) peak };
+}
+
+} // namespace
+
+int runRenderMidi (const juce::StringArray& args)
+{
+    if (args.size() < 2)
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty ("ok", false);
+        obj->setProperty ("error", juce::String::fromUTF8 ("用法: Sonahost --render-midi <输入.mid> <输出.wav> [音色库.sf2]"));
+        printJson (juce::var (obj));
+        return 2;
+    }
+
+    const juce::File midiFile (args[0]);
+    const juce::File outputFile (args[1]);
+    const juce::File soundbankFile = args.size() > 2 ? juce::File (args[2]) : juce::File();
+
+    juce::MidiFile midi;
+    {
+        juce::FileInputStream stream (midiFile);
+        if (! stream.openedOk() || ! midi.readFrom (stream))
+        {
+            auto* obj = new juce::DynamicObject();
+            obj->setProperty ("ok", false);
+            obj->setProperty ("error", juce::String::fromUTF8 ("无法读取 MIDI 文件: ") + midiFile.getFullPathName());
+            printJson (juce::var (obj));
+            return 2;
+        }
+    }
+    midi.convertTimestampTicksToSeconds();
+
+    struct Event { double time; juce::MidiMessage message; };
+    std::vector<Event> events;
+    double lastTime = 0.0;
+    for (int t = 0; t < midi.getNumTracks(); ++t)
+    {
+        const auto* track = midi.getTrack (t);
+        for (int i = 0; i < track->getNumEvents(); ++i)
+        {
+            const auto& e = track->getEventPointer (i)->message;
+            if (e.isMetaEvent())
+                continue;
+            events.push_back ({ e.getTimeStamp(), e });
+            lastTime = juce::jmax (lastTime, e.getTimeStamp());
+        }
+    }
+    std::sort (events.begin(), events.end(),
+               [] (const Event& a, const Event& b) { return a.time < b.time; });
+
+    BuiltinSynth synth;
+    const auto loadError = synth.loadSoundbank (soundbankFile);
+    if (loadError.isNotEmpty())
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty ("ok", false);
+        obj->setProperty ("error", loadError);
+        printJson (juce::var (obj));
+        return 2;
+    }
+
+    const double sampleRate = 44100.0;
+    const int blockSize = 512;
+    synth.prepare (sampleRate, blockSize);
+    synth.resetChannelsForMidiFile();
+
+    const double duration = lastTime + 2.5; // 混响/延音尾巴
+    const int totalSamples = (int) (duration * sampleRate);
+    juce::AudioBuffer<float> rendered (2, totalSamples);
+    rendered.clear();
+
+    const auto startMs = juce::Time::getMillisecondCounterHiRes();
+    size_t eventIndex = 0;
+    juce::AudioBuffer<float> block (2, blockSize);
+    for (int pos = 0; pos < totalSamples; pos += blockSize)
+    {
+        const int thisBlock = juce::jmin (blockSize, totalSamples - pos);
+        block.clear();
+        juce::MidiBuffer midiBuffer;
+        while (eventIndex < events.size()
+               && (int) (events[eventIndex].time * sampleRate) < pos + thisBlock)
+        {
+            const int offset = juce::jlimit (0, thisBlock - 1,
+                                             (int) (events[eventIndex].time * sampleRate) - pos);
+            midiBuffer.addEvent (events[eventIndex].message, offset);
+            ++eventIndex;
+        }
+        juce::AudioBuffer<float> view (block.getArrayOfWritePointers(), 2, thisBlock);
+        synth.process (view, midiBuffer, true);
+        for (int ch = 0; ch < 2; ++ch)
+            rendered.copyFrom (ch, pos, block, ch, 0, thisBlock);
+    }
+    const double renderMs = juce::Time::getMillisecondCounterHiRes() - startMs;
+
+    rendered.applyGain (0.85f);
+    auto stats = measureBuffer (rendered);
+    const double peakBefore = stats.peak;
+    if (stats.peak > 0.98)
+    {
+        rendered.applyGain ((float) (0.98 / stats.peak));
+        stats = measureBuffer (rendered);
+    }
+
+    const bool wavWritten = writeWav (outputFile, rendered, sampleRate);
+    const bool nonSilent = stats.rms > 0.001 && stats.peak > 0.01;
+
+    auto* report = new juce::DynamicObject();
+    report->setProperty ("ok", nonSilent && wavWritten);
+    report->setProperty ("mode", "render-midi");
+    report->setProperty ("midiFile", midiFile.getFullPathName());
+    report->setProperty ("soundbank", synth.getSoundbankPath());
+    report->setProperty ("presetCount", synth.getPresetCount());
+    report->setProperty ("eventCount", (int) events.size());
+    report->setProperty ("durationSeconds", duration);
+    report->setProperty ("renderMs", renderMs);
+    report->setProperty ("rms", stats.rms);
+    report->setProperty ("peak", stats.peak);
+    report->setProperty ("peakBeforeNormalize", peakBefore);
+    report->setProperty ("nonSilent", nonSilent);
+    report->setProperty ("wavWritten", wavWritten);
+    report->setProperty ("wavFile", outputFile.getFullPathName());
+    printJson (juce::var (report));
+    return (nonSilent && wavWritten) ? 0 : 3;
+}
+
+int runBuiltinTest (const juce::StringArray& args)
+{
+    if (args.isEmpty())
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty ("ok", false);
+        obj->setProperty ("error", juce::String::fromUTF8 ("用法: Sonahost --builtin-test <输出.wav> [音色库.sf2]"));
+        printJson (juce::var (obj));
+        return 2;
+    }
+
+    const juce::File outputFile (args[0]);
+    const juce::File soundbankFile = args.size() > 1 ? juce::File (args[1]) : juce::File();
+
+    BuiltinSynth synth;
+    const auto loadError = synth.loadSoundbank (soundbankFile);
+    if (loadError.isNotEmpty())
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty ("ok", false);
+        obj->setProperty ("error", loadError);
+        printJson (juce::var (obj));
+        return 2;
+    }
+
+    const double sampleRate = 44100.0;
+    const int blockSize = 512;
+    const double segmentSeconds = 1.6;
+    const int segmentSamples = (int) (segmentSeconds * sampleRate);
+    const int numInstruments = (int) BuiltinSynth::instruments().size();
+    juce::AudioBuffer<float> rendered (2, segmentSamples * numInstruments);
+    rendered.clear();
+
+    juce::Array<juce::var> instrumentReports;
+    bool allNonSilent = true;
+
+    for (int idx = 0; idx < numInstruments; ++idx)
+    {
+        synth.prepare (sampleRate, blockSize);
+        synth.setInstrument (idx);
+        const bool isDrums = BuiltinSynth::instruments()[(size_t) idx].bank == 128;
+        const int notes[] = { 60, 64, 67, 72 };
+        const int drumNotes[] = { 36, 38, 42, 46 };
+
+        juce::AudioBuffer<float> segment (2, segmentSamples);
+        segment.clear();
+        juce::AudioBuffer<float> block (2, blockSize);
+        for (int pos = 0; pos < segmentSamples; pos += blockSize)
+        {
+            const int thisBlock = juce::jmin (blockSize, segmentSamples - pos);
+            block.clear();
+            juce::MidiBuffer midiBuffer;
+            for (int i = 0; i < 4; ++i)
+            {
+                const int onTime = (int) (sampleRate * 0.3 * i);
+                const int offTime = onTime + (int) (sampleRate * 0.28);
+                const int note = isDrums ? drumNotes[i] : notes[i];
+                if (onTime >= pos && onTime < pos + thisBlock)
+                    midiBuffer.addEvent (juce::MidiMessage::noteOn (1, note, (juce::uint8) 105), onTime - pos);
+                if (offTime >= pos && offTime < pos + thisBlock)
+                    midiBuffer.addEvent (juce::MidiMessage::noteOff (1, note), offTime - pos);
+            }
+            juce::AudioBuffer<float> view (block.getArrayOfWritePointers(), 2, thisBlock);
+            synth.process (view, midiBuffer, false);
+            for (int ch = 0; ch < 2; ++ch)
+                segment.copyFrom (ch, pos, block, ch, 0, thisBlock);
+        }
+
+        const auto stats = measureBuffer (segment);
+        const bool nonSilent = stats.rms > 0.0005 && stats.peak > 0.01;
+        allNonSilent = allNonSilent && nonSilent;
+
+        auto* item = new juce::DynamicObject();
+        item->setProperty ("name", juce::String::fromUTF8 (BuiltinSynth::instruments()[(size_t) idx].nameUtf8));
+        item->setProperty ("bank", BuiltinSynth::instruments()[(size_t) idx].bank);
+        item->setProperty ("preset", BuiltinSynth::instruments()[(size_t) idx].preset);
+        item->setProperty ("rms", stats.rms);
+        item->setProperty ("peak", stats.peak);
+        item->setProperty ("nonSilent", nonSilent);
+        instrumentReports.add (juce::var (item));
+
+        for (int ch = 0; ch < 2; ++ch)
+            rendered.copyFrom (ch, idx * segmentSamples, segment, ch, 0, segmentSamples);
+    }
+
+    rendered.applyGain (0.85f);
+    auto stats = measureBuffer (rendered);
+    if (stats.peak > 0.98)
+    {
+        rendered.applyGain ((float) (0.98 / stats.peak));
+        stats = measureBuffer (rendered);
+    }
+    const bool wavWritten = writeWav (outputFile, rendered, sampleRate);
+
+    auto* report = new juce::DynamicObject();
+    report->setProperty ("ok", allNonSilent && wavWritten);
+    report->setProperty ("mode", "builtin-test");
+    report->setProperty ("soundbank", synth.getSoundbankPath());
+    report->setProperty ("presetCount", synth.getPresetCount());
+    report->setProperty ("instruments", instrumentReports);
+    report->setProperty ("rms", stats.rms);
+    report->setProperty ("peak", stats.peak);
+    report->setProperty ("wavWritten", wavWritten);
+    report->setProperty ("wavFile", outputFile.getFullPathName());
+    printJson (juce::var (report));
+    return (allNonSilent && wavWritten) ? 0 : 3;
+}
+
+int runArrangementTest (const juce::StringArray& args)
+{
+    // args: <输入.mid> <输出.wav> [音色库.sf2]
+    if (args.size() < 2)
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty ("ok", false);
+        obj->setProperty ("error", juce::String::fromUTF8 ("用法: Sonahost --arrangement-test <输入.mid> <输出.wav> [音色库.sf2]"));
+        printJson (juce::var (obj));
+        return 2;
+    }
+
+    HostEngine engine;
+    engine.prepare (44100.0, 512);
+    if (args.size() > 2)
+    {
+        const auto error = engine.getBuiltinSynth().loadSoundbank (juce::File (args[2]));
+        if (error.isNotEmpty())
+        {
+            auto* obj = new juce::DynamicObject();
+            obj->setProperty ("ok", false);
+            obj->setProperty ("error", error);
+            printJson (juce::var (obj));
+            return 2;
+        }
+    }
+
+    const auto loadError = engine.loadArrangement (juce::File (args[0]));
+    if (loadError.isNotEmpty())
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty ("ok", false);
+        obj->setProperty ("error", loadError);
+        printJson (juce::var (obj));
+        return 2;
+    }
+
+    auto& arr = engine.getArrangement();
+    juce::Array<juce::var> trackReports;
+    for (const auto& track : arr.getTracks())
+    {
+        auto* item = new juce::DynamicObject();
+        item->setProperty ("channel", track.channel);
+        item->setProperty ("name", track.name);
+        item->setProperty ("program", track.program);
+        item->setProperty ("isDrums", track.isDrums);
+        item->setProperty ("noteCount", track.noteCount);
+        trackReports.add (juce::var (item));
+    }
+
+    const juce::File outputFile (args[1]);
+    const auto exportError = engine.exportArrangement (outputFile);
+
+    double rms = 0.0, peak = 0.0;
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatReader> reader (
+        wav.createReaderFor (new juce::FileInputStream (outputFile), true));
+    if (reader != nullptr && reader->lengthInSamples > 0)
+    {
+        juce::AudioBuffer<float> buffer ((int) reader->numChannels,
+                                         (int) reader->lengthInSamples);
+        reader->read (&buffer, 0, (int) reader->lengthInSamples, 0, true, true);
+        const auto stats = measureBuffer (buffer);
+        rms = stats.rms;
+        peak = stats.peak;
+    }
+
+    auto* report = new juce::DynamicObject();
+    report->setProperty ("ok", exportError.isEmpty() && rms > 0.001 && peak > 0.01);
+    report->setProperty ("mode", "arrangement-test");
+    report->setProperty ("fileName", arr.getFileName());
+    report->setProperty ("trackCount", (int) arr.getTracks().size());
+    report->setProperty ("tracks", trackReports);
+    report->setProperty ("durationSeconds", arr.getDurationSeconds());
+    report->setProperty ("exportError", exportError);
+    report->setProperty ("rms", rms);
+    report->setProperty ("peak", peak);
+    report->setProperty ("wavFile", outputFile.getFullPathName());
+    printJson (juce::var (report));
+    return (exportError.isEmpty() && rms > 0.001 && peak > 0.01) ? 0 : 3;
 }

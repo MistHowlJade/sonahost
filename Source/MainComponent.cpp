@@ -136,6 +136,16 @@ MainComponent::MainComponent()
     masterSlider.onValueChange = [this] { engine.setMasterGain ((float) masterSlider.getValue()); };
     addAndMakeVisible (masterSlider);
 
+    builtinLabel.setJustificationType (juce::Justification::centredRight);
+    addAndMakeVisible (builtinLabel);
+    addAndMakeVisible (builtinBox);
+    for (int i = 0; i < (int) BuiltinSynth::instruments().size(); ++i)
+        builtinBox.addItem (juce::String::fromUTF8 (BuiltinSynth::instruments()[(size_t) i].nameUtf8), i + 1);
+    builtinBox.addItem (juce::String::fromUTF8 ("无（音频输入直通）"), 100);
+    builtinBox.addItem (juce::String::fromUTF8 ("VST3 乐器（双击列表加载）"), 101);
+    builtinBox.setSelectedItemIndex (0, juce::dontSendNotification);
+    builtinBox.onChange = [this] { selectBuiltinInstrument (builtinBox.getSelectedItemIndex()); };
+
     midiLabel.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (midiLabel);
     addAndMakeVisible (midiDeviceBox);
@@ -163,6 +173,7 @@ MainComponent::MainComponent()
     pluginListBox.setRowHeight (34);
     addAndMakeVisible (pluginListBox);
 
+    chainTitle.setText (juce::String::fromUTF8 ("乐器与效果链（内置音色开箱即用，VST3 为扩展）"), juce::dontSendNotification);
     chainTitle.setFont (juce::FontOptions (15.0f, juce::Font::bold));
     addAndMakeVisible (chainTitle);
 
@@ -196,12 +207,77 @@ MainComponent::MainComponent()
     statusLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9aa3b2));
     addAndMakeVisible (statusLabel);
 
+    arrangementTitle.setFont (juce::FontOptions (15.0f, juce::Font::bold));
+    addAndMakeVisible (arrangementTitle);
+    for (auto* button : { &importMidiButton, &playButton, &stopButton, &exportButton })
+        addAndMakeVisible (button);
+    addAndMakeVisible (loopButton);
+    addAndMakeVisible (progressSlider);
+    addAndMakeVisible (timeLabel);
+    progressSlider.setRange (0.0, 1.0, 0.001);
+    progressSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+    progressSlider.onDragEnd = [this]
+    {
+        auto& arr = engine.getArrangement();
+        if (arr.isLoaded())
+            arr.setPositionSeconds (progressSlider.getValue() * arr.getDurationSeconds());
+    };
+    importMidiButton.onClick = [this] { importArrangement(); };
+    playButton.onClick = [this]
+    {
+        if (! engine.getArrangement().isLoaded())
+        {
+            setStatus (juce::String::fromUTF8 ("先点「导入 MIDI…」选一个伴奏/编曲文件，或直接弹内置音色。"));
+            return;
+        }
+        engine.playArrangement();
+        setStatus (juce::String::fromUTF8 ("编曲播放中：") + engine.getArrangement().getFileName()
+                   + juce::String::fromUTF8 ("（混音台可调每轨音量/声像/静音，可录音）"));
+    };
+    stopButton.onClick = [this]
+    {
+        engine.stopArrangement();
+        setStatus (juce::String::fromUTF8 ("编曲已停止，回到内置音色演奏。"));
+    };
+    loopButton.onClick = [this] { engine.getArrangement().setLooping (loopButton.getToggleState()); };
+    exportButton.onClick = [this]
+    {
+        if (! engine.getArrangement().isLoaded())
+        {
+            setStatus (juce::String::fromUTF8 ("还没有导入 MIDI 编曲，无法导出。"));
+            return;
+        }
+        fileChooser = std::make_unique<juce::FileChooser> (
+            juce::String::fromUTF8 ("导出伴奏 WAV"),
+            juce::File::getSpecialLocation (juce::File::userMusicDirectory)
+                .getChildFile ("Sonahost")
+                .getChildFile (juce::String::fromUTF8 ("伴奏导出.wav")),
+            "*.wav");
+        fileChooser->launchAsync (juce::FileBrowserComponent::saveMode
+                                      | juce::FileBrowserComponent::canSelectFiles
+                                      | juce::FileBrowserComponent::warnAboutOverwriting,
+                                  [this] (const juce::FileChooser& chooser)
+                                  {
+                                      const auto file = chooser.getResult();
+                                      if (file == juce::File {})
+                                          return;
+                                      setStatus (juce::String::fromUTF8 ("正在导出伴奏…"));
+                                      const auto error = engine.exportArrangement (file.withFileExtension ("wav"));
+                                      setStatus (error.isNotEmpty() ? error
+                                                                    : juce::String::fromUTF8 ("伴奏已导出：") + file.getFullPathName());
+                                  });
+    };
+    mixerViewport.setViewedComponent (&mixerContent, false);
+    mixerViewport.setScrollBarsShown (true, false);
+    addAndMakeVisible (mixerViewport);
+
     keyboard.setAvailableRange (36, 96);
     keyboard.setKeyWidth (22.0f);
     addAndMakeVisible (keyboard);
 
     // 音频设备：无设备时不崩溃，引擎以离线参数待命
     engine.prepare (48000.0, 512);
+    const auto builtinError = engine.setBuiltinInstrument (0); // 默认内置钢琴，开箱出声
     const auto audioError = deviceManager.initialise (2, 2, nullptr, true);
     deviceManager.addAudioCallback (this);
     deviceManager.addMidiInputDeviceCallback ("", this);
@@ -210,15 +286,15 @@ MainComponent::MainComponent()
     refreshPluginList();
     refreshSlotRows();
 
-    if (audioError.isNotEmpty() || deviceManager.getCurrentAudioDevice() == nullptr)
-        setStatus (juce::String::fromUTF8 ("未检测到音频设备（可点「音频设置」选择）。插件扫描与加载不受影响。标准 VST3 目录：")
-                   + sonahost::describeStandardDirectories());
+    if (builtinError.isNotEmpty())
+        setStatus (builtinError + juce::String::fromUTF8 ("。VST3 插件仍可正常使用。"));
+    else if (audioError.isNotEmpty() || deviceManager.getCurrentAudioDevice() == nullptr)
+        setStatus (juce::String::fromUTF8 ("内置钢琴已就绪（未检测到音频设备，点「音频设置」选择后即可弹）。不用装任何插件就能演奏，VST3 是扩展。"));
     else
-        setStatus (juce::String::fromUTF8 ("就绪。点「扫描标准目录」找你电脑上的 VST3 插件。标准目录：")
-                   + sonahost::describeStandardDirectories());
+        setStatus (juce::String::fromUTF8 ("内置钢琴已就绪，直接弹键盘或电脑键盘（A-K）出声。顶部可换弦乐/Pad/超锯齿/贝斯/竖琴/鼓组，VST3 插件是扩展。"));
 
     setWantsKeyboardFocus (true);
-    setSize (1180, 760);
+    setSize (1280, 900);
     startTimerHz (20);
 }
 
@@ -287,11 +363,13 @@ void MainComponent::resized()
 
     auto secondBar = area.removeFromTop (40).reduced (10, 6);
     bpmLabel.setBounds (secondBar.removeFromLeft (42));
-    bpmSlider.setBounds (secondBar.removeFromLeft (210));
+    bpmSlider.setBounds (secondBar.removeFromLeft (190));
     masterLabel.setBounds (secondBar.removeFromLeft (56));
-    masterSlider.setBounds (secondBar.removeFromLeft (230));
-    midiLabel.setBounds (secondBar.removeFromLeft (88));
-    midiDeviceBox.setBounds (secondBar.removeFromLeft (248).reduced (0, 2));
+    masterSlider.setBounds (secondBar.removeFromLeft (200));
+    builtinLabel.setBounds (secondBar.removeFromLeft (76));
+    builtinBox.setBounds (secondBar.removeFromLeft (196).reduced (0, 2));
+    midiLabel.setBounds (secondBar.removeFromLeft (80));
+    midiDeviceBox.setBounds (secondBar.removeFromLeft (200).reduced (0, 2));
 
     statusLabel.setBounds (area.removeFromBottom (30).reduced (10, 2));
     auto keyboardArea = area.removeFromBottom (130).reduced (10, 4);
@@ -306,13 +384,37 @@ void MainComponent::resized()
     chainTitle.setBounds (right.removeFromTop (24));
     for (auto& row : slotRows)
     {
-        auto rowArea = right.removeFromTop (58).reduced (0, 4);
+        auto rowArea = right.removeFromTop (50).reduced (0, 3);
         row.titleLabel.setBounds (rowArea.removeFromLeft (64));
         row.removeButton.setBounds (rowArea.removeFromRight (64).reduced (2, 8));
         row.bypassButton.setBounds (rowArea.removeFromRight (72).reduced (2, 8));
         row.editorButton.setBounds (rowArea.removeFromRight (92).reduced (2, 8));
         row.loadButton.setBounds (rowArea.removeFromRight (72).reduced (2, 8));
         row.nameLabel.setBounds (rowArea.reduced (6, 0));
+    }
+
+    // 编曲区
+    arrangementTitle.setBounds (right.removeFromTop (26));
+    auto transport = right.removeFromTop (38).reduced (0, 4);
+    importMidiButton.setBounds (transport.removeFromLeft (110).reduced (2, 2));
+    playButton.setBounds (transport.removeFromLeft (84).reduced (2, 2));
+    stopButton.setBounds (transport.removeFromLeft (84).reduced (2, 2));
+    loopButton.setBounds (transport.removeFromLeft (70).reduced (2, 2));
+    exportButton.setBounds (transport.removeFromLeft (130).reduced (2, 2));
+    timeLabel.setBounds (transport.removeFromRight (110));
+    progressSlider.setBounds (transport.reduced (6, 8));
+    mixerViewport.setBounds (right.reduced (0, 4));
+    const int rowHeight = 36;
+    mixerContent.setSize (juce::jmax (100, mixerViewport.getWidth() - 14),
+                          juce::jmax (rowHeight, (int) mixerRows.size() * rowHeight));
+    for (size_t i = 0; i < mixerRows.size(); ++i)
+    {
+        auto& row = *mixerRows[i];
+        auto rowArea = juce::Rectangle<int> (0, (int) i * rowHeight, mixerContent.getWidth(), rowHeight).reduced (4, 3);
+        row.nameLabel.setBounds (rowArea.removeFromLeft (190));
+        row.muteButton.setBounds (rowArea.removeFromLeft (76));
+        row.panSlider.setBounds (rowArea.removeFromRight (150).reduced (4, 6));
+        row.volumeSlider.setBounds (rowArea.reduced (4, 6));
     }
 }
 
@@ -474,6 +576,20 @@ void MainComponent::listBoxItemDoubleClicked (int row, const juce::MouseEvent&)
 
 void MainComponent::timerCallback()
 {
+    auto& arr = engine.getArrangement();
+    if (arr.isLoaded() && ! progressSlider.isMouseButtonDown())
+    {
+        const double duration = juce::jmax (0.001, arr.getDurationSeconds());
+        progressSlider.setValue (arr.getPositionSeconds() / duration, juce::dontSendNotification);
+        auto formatTime = [] (double seconds)
+        {
+            const int total = (int) seconds;
+            return juce::String (total / 60) + ":" + juce::String (total % 60).paddedLeft ('0', 2);
+        };
+        timeLabel.setText (formatTime (arr.getPositionSeconds()) + " / " + formatTime (duration),
+                           juce::dontSendNotification);
+    }
+
     const float peak = engine.getPeakLevel();
     displayedPeak = juce::jmax (peak, displayedPeak * 0.82f);
     repaint (getLocalBounds().removeFromTop (54));
@@ -579,12 +695,15 @@ void MainComponent::refreshSlotRows()
     {
         auto& row = slotRows[(size_t) i];
         const bool has = engine.slotHasPlugin (i);
-        row.nameLabel.setText (has ? engine.slotPluginName (i) : juce::String::fromUTF8 ("（空）"), juce::dontSendNotification);
+        const bool builtinHere = i == HostEngine::instrumentSlot && engine.isBuiltinActive();
+        row.nameLabel.setText (builtinHere ? engine.builtinInstrumentName()
+                                           : (has ? engine.slotPluginName (i) : juce::String::fromUTF8 ("（空）")),
+                               juce::dontSendNotification);
         row.nameLabel.setColour (juce::Label::textColourId,
-                                 has ? juce::Colour (0xffe6eaf2) : juce::Colour (0xff9aa3b2));
-        row.editorButton.setEnabled (has);
-        row.removeButton.setEnabled (has);
-        row.bypassButton.setEnabled (has);
+                                 (has || builtinHere) ? juce::Colour (0xffe6eaf2) : juce::Colour (0xff9aa3b2));
+        row.editorButton.setEnabled (has && ! builtinHere);
+        row.removeButton.setEnabled (has || builtinHere);
+        row.bypassButton.setEnabled (has || builtinHere);
         row.bypassButton.setToggleState (engine.isBypassed (i), juce::dontSendNotification);
     }
 }
@@ -609,6 +728,19 @@ void MainComponent::showLoadMenu (int slotIndex)
     juce::PopupMenu menu;
     int itemId = 1;
     juce::Array<juce::PluginDescription> candidates;
+    const int builtinCount = (int) BuiltinSynth::instruments().size();
+
+    if (wantInstrument)
+    {
+        juce::PopupMenu builtinMenu;
+        for (int i = 0; i < builtinCount; ++i)
+            builtinMenu.addItem (1000 + i,
+                                 juce::String::fromUTF8 (BuiltinSynth::instruments()[(size_t) i].nameUtf8),
+                                 true, engine.isBuiltinActive() && engine.getBuiltinInstrument() == i);
+        menu.addSubMenu (juce::String::fromUTF8 ("内置音色（开箱即用）"), builtinMenu);
+        menu.addItem (1000 + builtinCount, juce::String::fromUTF8 ("无（音频输入直通）"));
+        menu.addSeparator();
+    }
 
     for (const auto& desc : visiblePlugins)
     {
@@ -619,17 +751,22 @@ void MainComponent::showLoadMenu (int slotIndex)
         }
     }
 
-    if (candidates.isEmpty())
+    if (candidates.isEmpty() && ! wantInstrument)
     {
-        setStatus (wantInstrument ? juce::String::fromUTF8 ("还没有扫描到乐器插件，先点「扫描标准目录」。")
-                                  : juce::String::fromUTF8 ("还没有扫描到效果插件，先点「扫描标准目录」。"));
+        setStatus (juce::String::fromUTF8 ("还没有扫描到效果插件，先点「扫描标准目录」。"));
         return;
     }
+    if (candidates.isEmpty() && wantInstrument)
+        menu.addItem (-1, juce::String::fromUTF8 ("（未扫描到 VST3 乐器，内置音色照常可用）"), false);
 
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&slotRows[(size_t) slotIndex].loadButton),
-                        [this, slotIndex, candidates] (int result)
+                        [this, slotIndex, candidates, builtinCount] (int result)
                         {
-                            if (result > 0 && result <= candidates.size())
+                            if (result >= 1000 && result < 1000 + builtinCount)
+                                selectBuiltinInstrument (result - 1000);
+                            else if (result == 1000 + builtinCount)
+                                selectBuiltinInstrument (builtinCount);
+                            else if (result > 0 && result <= candidates.size())
                                 loadPluginIntoSlot (slotIndex, candidates.getReference (result - 1));
                         });
 }
@@ -660,6 +797,7 @@ void MainComponent::loadPluginIntoSlot (int slotIndex, const juce::PluginDescrip
             plugin->setStateInformation (stateToRestore->getData(), (int) stateToRestore->getSize());
 
     refreshSlotRows();
+    syncBuiltinBox();
     setStatus (juce::String::fromUTF8 ("已加载：") + description.name
                + (slotIndex == HostEngine::instrumentSlot
                       ? juce::String::fromUTF8 ("（乐器槽）")
@@ -697,10 +835,133 @@ void MainComponent::closeEditor (int slotIndex)
 void MainComponent::removePluginFromSlot (int slotIndex)
 {
     closeEditor (slotIndex);
+    if (slotIndex == HostEngine::instrumentSlot && engine.isBuiltinActive())
+    {
+        selectBuiltinInstrument ((int) BuiltinSynth::instruments().size()); // 无（直通）
+        return;
+    }
     auto old = engine.clearPlugin (slotIndex);
     old.reset();
+    if (slotIndex == HostEngine::instrumentSlot)
+    {
+        // 移除 VST3 乐器后回到内置钢琴，不让软件变空壳
+        const auto error = engine.setBuiltinInstrument (0);
+        if (error.isNotEmpty())
+            setStatus (error);
+    }
     refreshSlotRows();
+    syncBuiltinBox();
     setStatus (juce::String::fromUTF8 ("已移除插件"));
+}
+
+void MainComponent::importArrangement()
+{
+    fileChooser = std::make_unique<juce::FileChooser> (
+        juce::String::fromUTF8 ("导入 MIDI 编曲"),
+        juce::File::getSpecialLocation (juce::File::userMusicDirectory),
+        "*.mid;*.midi");
+    fileChooser->launchAsync (juce::FileBrowserComponent::openMode
+                                  | juce::FileBrowserComponent::canSelectFiles,
+                              [this] (const juce::FileChooser& chooser)
+                              {
+                                  const auto file = chooser.getResult();
+                                  if (! file.existsAsFile())
+                                      return;
+                                  const auto error = engine.loadArrangement (file);
+                                  if (error.isNotEmpty())
+                                  {
+                                      juce::AlertWindow::showMessageBoxAsync (
+                                          juce::MessageBoxIconType::WarningIcon,
+                                          juce::String::fromUTF8 ("导入失败"), error);
+                                      return;
+                                  }
+                                  rebuildMixerRows();
+                                  const auto& arr = engine.getArrangement();
+                                  setStatus (juce::String::fromUTF8 ("编曲已导入：") + arr.getFileName()
+                                             + juce::String::fromUTF8 (" · ") + juce::String ((int) arr.getTracks().size())
+                                             + juce::String::fromUTF8 (" 轨 · 点「▶ 播放」用内置音色播放"));
+                              });
+}
+
+void MainComponent::rebuildMixerRows()
+{
+    mixerRows.clear();
+    for (const auto& track : engine.getArrangement().getTracks())
+    {
+        auto row = std::make_unique<MixerRow>();
+        row->channel = track.channel;
+        row->nameLabel.setText (track.name, juce::dontSendNotification);
+        row->volumeSlider.setRange (0.0, 1.5, 0.01);
+        row->volumeSlider.setValue (1.0, juce::dontSendNotification);
+        row->volumeSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        row->volumeSlider.setTooltip (juce::String::fromUTF8 ("音量"));
+        row->panSlider.setRange (-1.0, 1.0, 0.01);
+        row->panSlider.setValue (0.0, juce::dontSendNotification);
+        row->panSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        row->panSlider.setTooltip (juce::String::fromUTF8 ("声像"));
+        const int channel = track.channel;
+        row->muteButton.onClick = [this, channel, &rowRef = *row]
+        {
+            engine.getArrangement().setTrackMuted (channel, rowRef.muteButton.getToggleState());
+        };
+        row->volumeSlider.onValueChange = [this, channel, &rowRef = *row]
+        {
+            engine.getArrangement().setTrackVolume (channel, (float) rowRef.volumeSlider.getValue());
+        };
+        row->panSlider.onValueChange = [this, channel, &rowRef = *row]
+        {
+            engine.getArrangement().setTrackPan (channel, (float) rowRef.panSlider.getValue());
+        };
+        mixerContent.addAndMakeVisible (row->nameLabel);
+        mixerContent.addAndMakeVisible (row->muteButton);
+        mixerContent.addAndMakeVisible (row->volumeSlider);
+        mixerContent.addAndMakeVisible (row->panSlider);
+        mixerRows.push_back (std::move (row));
+    }
+    resized();
+}
+
+void MainComponent::selectBuiltinInstrument (int comboIndex)
+{
+    const int builtinCount = (int) BuiltinSynth::instruments().size();
+    if (comboIndex >= builtinCount + 1)
+    {
+        // 「VST3 乐器」只是指示项：没有已加载插件时提示从列表双击
+        if (! engine.slotHasPlugin (HostEngine::instrumentSlot))
+            setStatus (juce::String::fromUTF8 ("在左侧插件列表双击一个 VST3 乐器即可加载；没扫描到也没关系，内置音色照常可用。"));
+        syncBuiltinBox();
+        return;
+    }
+
+    closeEditor (HostEngine::instrumentSlot);
+    const int index = comboIndex >= builtinCount ? -1 : comboIndex;
+    const auto error = engine.setBuiltinInstrument (index);
+    if (error.isNotEmpty())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
+                                                juce::String::fromUTF8 ("内置音色不可用"), error);
+    }
+    else
+    {
+        setStatus (index < 0
+                       ? juce::String::fromUTF8 ("已切换为音频输入直通（人声过效果链录音）。")
+                       : juce::String::fromUTF8 ("内置音色：")
+                             + juce::String::fromUTF8 (BuiltinSynth::instruments()[(size_t) index].nameUtf8)
+                             + juce::String::fromUTF8 ("，直接弹键盘出声。"));
+    }
+    refreshSlotRows();
+    syncBuiltinBox();
+}
+
+void MainComponent::syncBuiltinBox()
+{
+    const int builtinCount = (int) BuiltinSynth::instruments().size();
+    int index = builtinCount; // 无
+    if (engine.isBuiltinActive() && engine.getBuiltinInstrument() >= 0)
+        index = engine.getBuiltinInstrument();
+    else if (engine.slotHasPlugin (HostEngine::instrumentSlot))
+        index = builtinCount + 1; // VST3
+    builtinBox.setSelectedItemIndex (index, juce::dontSendNotification);
 }
 
 //==============================================================================
@@ -711,6 +972,8 @@ void MainComponent::saveProject (const juce::File& file)
     root->setProperty ("version", 1);
     root->setProperty ("bpm", engine.getBpm());
     root->setProperty ("masterGain", (double) engine.getMasterGain());
+    root->setProperty ("builtinInstrument",
+                       engine.isBuiltinActive() ? engine.getBuiltinInstrument() : -1);
 
     juce::Array<juce::var> slotsArray;
     for (int i = 0; i < HostEngine::totalSlots; ++i)
@@ -799,7 +1062,19 @@ void MainComponent::loadProject (const juce::File& file)
         engine.setBypassed (i, (bool) slotObj->getProperty ("bypassed"));
     }
 
+    // 恢复内置音色（工程里乐器槽有 VST3 时以插件为准）
+    if (! engine.slotHasPlugin (HostEngine::instrumentSlot)
+        && root->hasProperty ("builtinInstrument"))
+    {
+        const int builtinIndex = (int) root->getProperty ("builtinInstrument");
+        if (builtinIndex >= 0)
+            engine.setBuiltinInstrument (builtinIndex);
+        else
+            engine.setBuiltinInstrument (-1);
+    }
+
     refreshSlotRows();
+    syncBuiltinBox();
 
     if (missing.isEmpty())
     {

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(Sonahost VERSION 0.1.0 LANGUAGES C CXX)
+project(Sonahost VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,7 +17,7 @@ FetchContent_Declare(JUCE
 FetchContent_MakeAvailable(JUCE)
 
 # ---------------------------------------------------------------------------
-# 声宿 Sonahost —— VST3 插件宿主
+# 声宿 Sonahost —— 内置音色 + VST3 插件宿主
 # ---------------------------------------------------------------------------
 juce_add_gui_app(Sonahost
     PRODUCT_NAME "Sonahost"
@@ -29,6 +29,8 @@ juce_generate_juce_header(Sonahost)
 
 target_sources(Sonahost PRIVATE
     Source/Main.cpp
+    Source/BuiltinSynth.cpp
+    Source/Arrangement.cpp
     Source/HostEngine.cpp
     Source/MainComponent.cpp
     Source/SelfTest.cpp)
@@ -45,13 +47,15 @@ target_compile_definitions(Sonahost PRIVATE
     JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:Sonahost,JUCE_VERSION>")
 
 target_link_libraries(Sonahost PRIVATE
+    juce::juce_gui_basics
+    juce::juce_events
     juce::juce_audio_utils
     juce::juce_audio_processors
     juce::juce_recommended_config_flags
     juce::juce_recommended_warning_flags)
 
 # 高效轻量：Release 构建后 strip 符号，减小主程序体积（Windows 靠 /OPT 链接优化）
-if(NOT WIN32)
+if(NOT WIN32 AND NOT APPLE)
     add_custom_command(TARGET Sonahost POST_BUILD
         COMMAND ${CMAKE_STRIP} "$<TARGET_FILE:Sonahost>"
         COMMENT "Stripping Sonahost symbols")
@@ -121,7 +125,7 @@ target_link_libraries(SonahostTestDelay PRIVATE
     juce::juce_recommended_warning_flags)
 
 # 测试插件同样 strip，减小体积
-if(NOT WIN32)
+if(NOT WIN32 AND NOT APPLE)
     foreach(plugin_target SonahostTestSynth_VST3 SonahostTestDelay_VST3)
         if(TARGET ${plugin_target})
             add_custom_command(TARGET ${plugin_target} POST_BUILD

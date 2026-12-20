@@ -33,6 +33,39 @@ void HostEngine::prepare (double newSampleRate, int newBlockSize)
     for (int i = 0; i < totalSlots; ++i)
         if (slots[(size_t) i].plugin != nullptr)
             preparePlugin (*slots[(size_t) i].plugin, i == instrumentSlot);
+
+    builtinSynth.prepare (sampleRate, blockSize);
+}
+
+juce::String HostEngine::setBuiltinInstrument (int index)
+{
+    if (index < 0)
+    {
+        const juce::ScopedLock lock (processLock);
+        builtinActive = false;
+        builtinIndex = -1;
+        return {};
+    }
+
+    // 音色库只加载一次；加载在锁外做（读 25MB 文件不卡音频线程）
+    const auto error = builtinSynth.loadSoundbank();
+    if (error.isNotEmpty())
+        return error;
+
+    const juce::ScopedLock lock (processLock);
+    builtinSynth.prepare (sampleRate, blockSize);
+    builtinSynth.setInstrument (index);
+    builtinIndex = index;
+    builtinActive = true;
+    return {};
+}
+
+juce::String HostEngine::builtinInstrumentName() const
+{
+    if (! builtinActive || builtinIndex < 0)
+        return {};
+    return juce::String::fromUTF8 ("内置 · ")
+           + juce::String::fromUTF8 (BuiltinSynth::instruments()[(size_t) builtinIndex].nameUtf8);
 }
 
 void HostEngine::releaseResources()
@@ -41,6 +74,7 @@ void HostEngine::releaseResources()
     for (auto& slot : slots)
         if (slot.plugin != nullptr)
             slot.plugin->releaseResources();
+    builtinSynth.releaseResources();
 }
 
 void HostEngine::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -56,7 +90,18 @@ void HostEngine::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& mi
     emptyMidiBuffer.clear();
 
     auto& instrument = slots[(size_t) instrumentSlot];
-    if (instrument.plugin != nullptr && ! instrument.bypassed)
+    if (arrangement.isLoaded() && arrangement.isPlaying() && builtinSynth.isLoaded())
+    {
+        // 编曲播放优先：多轨内置音色 -> 效果链 -> 主增益（可录音）
+        buffer.clear();
+        arrangement.process (buffer, builtinSynth, sampleRate);
+    }
+    else if (builtinActive && builtinSynth.isLoaded() && ! instrument.bypassed)
+    {
+        buffer.clear();
+        builtinSynth.process (buffer, midi, false);
+    }
+    else if (instrument.plugin != nullptr && ! instrument.bypassed)
     {
         // 乐器从静音开始生成声音，忽略音频输入
         buffer.clear();
@@ -126,6 +171,8 @@ std::unique_ptr<juce::AudioPluginInstance> HostEngine::setPlugin (
         slot.description = description;
         slot.hasPlugin = slot.plugin != nullptr;
         slot.bypassed = false;
+        if (slotIndex == instrumentSlot && slot.hasPlugin)
+            builtinActive = false; // 加载 VST3 乐器后切到插件
     }
     return old;
 }
@@ -228,4 +275,42 @@ juce::Optional<juce::AudioPlayHead::PositionInfo> HostEngine::getPosition() cons
     info.setPpqPosition ((double) posSamples / sampleRate * bpm / 60.0);
     info.setPpqPositionOfLastBarStart (0.0);
     return info;
+}
+
+juce::String HostEngine::loadArrangement (const juce::File& midiFile)
+{
+    const auto error = builtinSynth.loadSoundbank();
+    if (error.isNotEmpty())
+        return error;
+    const juce::ScopedLock lock (processLock);
+    builtinSynth.prepare (sampleRate, blockSize);
+    return arrangement.loadMidiFile (midiFile);
+}
+
+void HostEngine::playArrangement()
+{
+    const juce::ScopedLock lock (processLock);
+    if (arrangement.isLoaded())
+        arrangement.play();
+}
+
+void HostEngine::stopArrangement()
+{
+    const juce::ScopedLock lock (processLock);
+    arrangement.stop();
+    builtinSynth.releaseResources();
+    builtinSynth.prepare (sampleRate, blockSize);
+    if (builtinActive)
+        builtinSynth.setInstrument (builtinIndex >= 0 ? builtinIndex : 0);
+}
+
+juce::String HostEngine::exportArrangement (const juce::File& outputFile)
+{
+    const juce::ScopedLock lock (processLock);
+    arrangement.stop();
+    auto error = arrangement.renderToWav (builtinSynth, outputFile);
+    builtinSynth.prepare (sampleRate, blockSize);
+    if (builtinActive && builtinIndex >= 0)
+        builtinSynth.setInstrument (builtinIndex);
+    return error;
 }
