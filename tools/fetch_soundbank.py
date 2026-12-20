@@ -24,7 +24,23 @@ def find_or_download():
     tmp = tempfile.mkdtemp()
     deb = os.path.join(tmp, 'fluid-soundfont-gm.deb')
     urllib.request.urlretrieve(DEB_URL, deb)
-    subprocess.run(['dpkg-deb', '-x', deb, tmp], check=True)
+    # 跨平台解包 .deb（ar 归档 + data.tar.*），不依赖 dpkg-deb（Windows/macOS 没有）
+    import io, tarfile
+    with open(deb, 'rb') as f:
+        assert f.read(8) == b'!<arch>\n', '不是 deb 文件'
+        while True:
+            header = f.read(60)
+            if len(header) < 60:
+                break
+            name = header[0:16].decode().strip()
+            size = int(header[48:58].decode().strip())
+            data = f.read(size)
+            if size % 2:
+                f.read(1)
+            if name.startswith('data.tar'):
+                with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+                    tar.extractall(tmp)
+                break
     sf2 = os.path.join(tmp, 'usr/share/sounds/sf2/FluidR3_GM.sf2')
     if not os.path.exists(sf2):
         sys.exit('解包后没找到 FluidR3_GM.sf2，请手动安装 fluid-soundfont-gm 后重试')
