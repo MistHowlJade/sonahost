@@ -1,0 +1,103 @@
+name: Build Sonahost
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            artifact: Sonahost-Windows
+          - name: macOS
+            os: macos-latest
+            artifact: Sonahost-macOS
+          - name: Linux
+            os: ubuntu-latest
+            artifact: Sonahost-Linux
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfreetype6-dev libx11-dev \
+            libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 3
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/Sonahost/test-plugins | Out-Null
+          Copy-Item "build/Sonahost_artefacts/Release/Sonahost.exe" dist/Sonahost/
+          Copy-Item -Recurse "build/SonahostTestSynth_artefacts/Release/VST3/SonahostTestSynth.vst3" dist/Sonahost/test-plugins/
+          Copy-Item -Recurse "build/SonahostTestDelay_artefacts/Release/VST3/SonahostTestDelay.vst3" dist/Sonahost/test-plugins/
+          Copy-Item README.md dist/Sonahost/
+          Compress-Archive -Path dist/Sonahost -DestinationPath Sonahost-Windows.zip
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist/Sonahost/test-plugins
+          cp -R "build/Sonahost_artefacts/Release/Sonahost.app" dist/Sonahost/
+          cp -R "build/SonahostTestSynth_artefacts/Release/VST3/SonahostTestSynth.vst3" dist/Sonahost/test-plugins/
+          cp -R "build/SonahostTestDelay_artefacts/Release/VST3/SonahostTestDelay.vst3" dist/Sonahost/test-plugins/
+          cp README.md dist/Sonahost/
+          ditto -c -k --sequesterRsrc --keepParent dist/Sonahost Sonahost-macOS.zip
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/Sonahost/test-plugins
+          cp "build/Sonahost_artefacts/Release/Sonahost" dist/Sonahost/
+          cp -R "build/SonahostTestSynth_artefacts/Release/VST3/SonahostTestSynth.vst3" dist/Sonahost/test-plugins/
+          cp -R "build/SonahostTestDelay_artefacts/Release/VST3/SonahostTestDelay.vst3" dist/Sonahost/test-plugins/
+          cp README.md dist/Sonahost/
+          tar -czf Sonahost-Linux.tar.gz -C dist Sonahost
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            Sonahost-Windows.zip
+            Sonahost-macOS.zip
+            Sonahost-Linux.tar.gz
+          if-no-files-found: ignore
+
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
