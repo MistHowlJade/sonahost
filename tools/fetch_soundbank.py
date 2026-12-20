@@ -6,6 +6,11 @@ fluid-soundfont-gm 包解出。FluidR3 GM 为 MIT 授权（Frank Wen）。
 默认完整库随包（约 142MB，128 件乐器+多套鼓组）；--lite 生成约 26MB 精简版。
 """
 import os, subprocess, sys, tempfile, urllib.request
+try:
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'soundbank', 'sonahost.sf2')
