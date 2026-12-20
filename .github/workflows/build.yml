@@ -35,6 +35,9 @@ jobs:
           sudo apt-get install -y libasound2-dev libfreetype6-dev libfontconfig1-dev libx11-dev \
             libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev
 
+      - name: Fetch builtin soundbank
+        run: python tools/fetch_soundbank.py
+
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
@@ -50,6 +53,7 @@ jobs:
           Copy-Item -Recurse "build/SonahostTestSynth_artefacts/Release/VST3/SonahostTestSynth.vst3" dist/Sonahost/test-plugins/
           Copy-Item -Recurse "build/SonahostTestDelay_artefacts/Release/VST3/SonahostTestDelay.vst3" dist/Sonahost/test-plugins/
           Copy-Item README.md dist/Sonahost/
+          Copy-Item -Recurse soundbank dist/Sonahost/
           Compress-Archive -Path dist/Sonahost -DestinationPath Sonahost-Windows.zip
 
       - name: Package (macOS)
@@ -60,6 +64,7 @@ jobs:
           cp -R "build/SonahostTestSynth_artefacts/Release/VST3/SonahostTestSynth.vst3" dist/Sonahost/test-plugins/
           cp -R "build/SonahostTestDelay_artefacts/Release/VST3/SonahostTestDelay.vst3" dist/Sonahost/test-plugins/
           cp README.md dist/Sonahost/
+          cp -R soundbank dist/Sonahost/
           ditto -c -k --sequesterRsrc --keepParent dist/Sonahost Sonahost-macOS.zip
 
       - name: Package (Linux)
@@ -70,6 +75,7 @@ jobs:
           cp -R "build/SonahostTestSynth_artefacts/Release/VST3/SonahostTestSynth.vst3" dist/Sonahost/test-plugins/
           cp -R "build/SonahostTestDelay_artefacts/Release/VST3/SonahostTestDelay.vst3" dist/Sonahost/test-plugins/
           cp README.md dist/Sonahost/
+          cp -R soundbank dist/Sonahost/
           tar -czf Sonahost-Linux.tar.gz -C dist Sonahost
 
       - name: Upload artifact
