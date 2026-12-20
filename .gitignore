@@ -1,0 +1,4 @@
+build/
+dist/
+*.sonahost
+.DS_Store
