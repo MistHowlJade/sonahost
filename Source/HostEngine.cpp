@@ -65,7 +65,7 @@ juce::String HostEngine::builtinInstrumentName() const
     if (! builtinActive || builtinIndex < 0)
         return {};
     return juce::String::fromUTF8 ("内置 · ")
-           + juce::String::fromUTF8 (BuiltinSynth::instruments()[(size_t) builtinIndex].nameUtf8);
+           + BuiltinSynth::instruments()[(size_t) builtinIndex].name;
 }
 
 void HostEngine::releaseResources()

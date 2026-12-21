@@ -51,7 +51,7 @@ juce::String Arrangement::loadMidiFile (const juce::File& file)
         for (const auto& inst : BuiltinSynth::instruments())
             if (inst.preset == info.program && (inst.bank == 128) == info.isDrums)
             {
-                name = juce::String::fromUTF8 (inst.nameUtf8);
+                name = inst.name;
                 break;
             }
         if (name.isEmpty())

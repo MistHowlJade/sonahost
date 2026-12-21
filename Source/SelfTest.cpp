@@ -2,6 +2,8 @@
 #include "HostEngine.h"
 #include "PluginPaths.h"
 #include "BuiltinSynth.h"
+#include "PianoRoll.h"
+#include "VocalTune.h"
 
 #include <iostream>
 
@@ -498,8 +500,13 @@ int runBuiltinTest (const juce::StringArray& args)
     {
         synth.prepare (sampleRate, blockSize);
         synth.setInstrument (idx);
-        const bool isDrums = BuiltinSynth::instruments()[(size_t) idx].bank == 128;
-        const int notes[] = { 60, 64, 67, 72 };
+        const auto& instInfo = BuiltinSynth::instruments()[(size_t) idx];
+        const bool isDrums = instInfo.bank == 128;
+        // 低音乐器（贝斯/低音提琴）采样音域低，用低八度测试音
+        const int baseNote = (instInfo.bank == 0
+                              && ((instInfo.preset >= 32 && instInfo.preset <= 39)
+                                  || instInfo.preset == 43)) ? 36 : 60;
+        const int notes[] = { baseNote, baseNote + 4, baseNote + 7, baseNote + 12 };
         const int drumNotes[] = { 36, 38, 42, 46 };
 
         juce::AudioBuffer<float> segment (2, segmentSamples);
@@ -531,7 +538,7 @@ int runBuiltinTest (const juce::StringArray& args)
         allNonSilent = allNonSilent && nonSilent;
 
         auto* item = new juce::DynamicObject();
-        item->setProperty ("name", juce::String::fromUTF8 (BuiltinSynth::instruments()[(size_t) idx].nameUtf8));
+        item->setProperty ("name", BuiltinSynth::instruments()[(size_t) idx].name);
         item->setProperty ("bank", BuiltinSynth::instruments()[(size_t) idx].bank);
         item->setProperty ("preset", BuiltinSynth::instruments()[(size_t) idx].preset);
         item->setProperty ("rms", stats.rms);
@@ -646,4 +653,90 @@ int runArrangementTest (const juce::StringArray& args)
     report->setProperty ("wavFile", outputFile.getFullPathName());
     printJson (juce::var (report));
     return (exportError.isEmpty() && rms > 0.001 && peak > 0.01) ? 0 : 3;
+}
+
+
+int runVocalTest (const juce::StringArray& args)
+{
+    if (args.size() < 1)
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty ("ok", false);
+        obj->setProperty ("error", juce::String::fromUTF8 ("用法: Sonahost --vocal-test <输出.wav>"));
+        printJson (juce::var (obj));
+        return 2;
+    }
+    // 合成跑调“人声”：基频+谐波，A4(440) 偏高 40 音分，带颤音
+    const double sr = 44100.0;
+    const int numSamples = (int) (sr * 3.0);
+    juce::AudioBuffer<float> buffer (1, numSamples);
+    const double detuned = 440.0 * std::pow (2.0, 40.0 / 1200.0);
+    double phase = 0.0;
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const double t = i / sr;
+        const double f = detuned * (1.0 + 0.004 * std::sin (2.0 * juce::MathConstants<double>::pi * 5.0 * t));
+        phase += 2.0 * juce::MathConstants<double>::pi * f / sr;
+        const float env = (float) juce::jmin (1.0, juce::jmin (t, 3.0 - t) * 8.0);
+        buffer.setSample (0, i, env * 0.5f * (float) (std::sin (phase)
+                             + 0.4 * std::sin (phase * 2.0)
+                             + 0.15 * std::sin (phase * 3.0)));
+    }
+    const juce::File outputFile (args[0]);
+    const auto inputFile = outputFile.getSiblingFile ("vocal-test-input.wav");
+    if (! writeWav (inputFile, buffer, sr))
+        return 3;
+    const auto result = VocalTune::processFile (inputFile, outputFile, 9, true, 1.0f); // A 小调
+    auto* report = new juce::DynamicObject();
+    const bool vocalOk = result.ok
+                         && result.medianDeviationCentsAfter < result.medianDeviationCentsBefore
+                         && result.voicedFrames > 20;
+    report->setProperty ("ok", vocalOk);
+    report->setProperty ("mode", "vocal-test");
+    report->setProperty ("error", result.error);
+    report->setProperty ("deviationBeforeCents", result.medianDeviationCentsBefore);
+    report->setProperty ("deviationAfterCents", result.medianDeviationCentsAfter);
+    report->setProperty ("voicedFrames", result.voicedFrames);
+    report->setProperty ("wavFile", outputFile.getFullPathName());
+    printJson (juce::var (report));
+    return vocalOk ? 0 : 3;
+}
+
+int runPianoRollTest (const juce::StringArray& args)
+{
+    if (args.size() < 1)
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty ("ok", false);
+        obj->setProperty ("error", juce::String::fromUTF8 ("用法: Sonahost --pianoroll-test <输出.mid>"));
+        printJson (juce::var (obj));
+        return 2;
+    }
+    PianoRoll roll;
+    roll.setNotes ({ { 60, 0.0, 1.0, 0.8f }, { 64, 1.0, 1.0, 0.8f },
+                     { 67, 2.0, 2.0, 0.9f }, { 72, 4.0, 4.0, 0.85f } });
+    const juce::File outputFile (args[0]);
+    const bool midiOk = roll.exportToMidiFile (outputFile, 0, false, 120.0);
+    int noteOns = 0, noteOffs = 0;
+    const double beatsPerSample = 120.0 / 60.0 / 48000.0;
+    for (int pos = 0; pos < 48000 * 8; pos += 512)
+    {
+        auto midi = roll.renderBlock (pos * beatsPerSample, beatsPerSample, 512);
+        for (const auto meta : midi)
+        {
+            if (meta.getMessage().isNoteOn()) ++noteOns;
+            if (meta.getMessage().isNoteOff()) ++noteOffs;
+        }
+    }
+    roll.undo(); // setNotes 清历史，undo 应无副作用
+    auto* report = new juce::DynamicObject();
+    const bool rollOk = midiOk && noteOns == 4 && noteOffs == 4
+                        && outputFile.existsAsFile() && outputFile.getSize() > 50;
+    report->setProperty ("ok", rollOk);
+    report->setProperty ("mode", "pianoroll-test");
+    report->setProperty ("noteOns", noteOns);
+    report->setProperty ("noteOffs", noteOffs);
+    report->setProperty ("midiBytes", (int) outputFile.getSize());
+    printJson (juce::var (report));
+    return rollOk ? 0 : 3;
 }

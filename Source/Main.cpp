@@ -22,6 +22,8 @@ void printHelp()
         << "                                              内置音色逐乐器自检并输出 JSON 报告\n"
         << "  Sonahost --arrangement-test <输入.mid> <输出.wav> [音色库.sf2]\n"
         << "                                              编曲导入分轨+导出自检并输出 JSON 报告\n"
+        << "  Sonahost --vocal-test <输出.wav>            修音自检（合成跑调人声验证）\n"
+        << "  Sonahost --pianoroll-test <输出.mid>        钢琴卷帘自检（导出 MIDI+渲染事件）\n"
         << "  Sonahost --version                          显示版本\n"
         << "  Sonahost --help                             显示本帮助\n";
 }
@@ -58,6 +60,10 @@ int runCommandLineMode (const juce::StringArray& args)
         return runBuiltinTest (argsAfter ("--builtin-test"));
     if (args.contains ("--arrangement-test"))
         return runArrangementTest (argsAfter ("--arrangement-test"));
+    if (args.contains ("--vocal-test"))
+        return runVocalTest (argsAfter ("--vocal-test"));
+    if (args.contains ("--pianoroll-test"))
+        return runPianoRollTest (argsAfter ("--pianoroll-test"));
 
     const int scanIndex = args.indexOf ("--scan");
     if (scanIndex >= 0)
